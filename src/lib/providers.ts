@@ -1,12 +1,19 @@
-import Anthropic from '@anthropic-ai/sdk'
-import OpenAI from 'openai'
+import type Anthropic from '@anthropic-ai/sdk'
+import type OpenAI from 'openai'
 import type { ChatCompletionContentPart, ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 import type { Attachment, Message, ModelOption, Settings } from './types'
 
+// The two SDKs are half of all the code, and only the first call to a provider needs
+// one: they load then (at start-up for the keys that are saved, when the models are listed).
+let OpenAISdk: typeof OpenAI | undefined
+let AnthropicSdk: typeof Anthropic | undefined
+const loadOpenAI = async () => (OpenAISdk ??= (await import('openai')).default)
+const loadAnthropic = async () => (AnthropicSdk ??= (await import('@anthropic-ai/sdk')).default)
+
 // Keys never leave the device except in the request to the provider itself,
 // which is why the browser-access flags are on: there is no server in between.
-function openai(s: Settings) {
-  return new OpenAI({
+async function openai(s: Settings) {
+  return new (await loadOpenAI())({
     // Local servers (Ollama, LM Studio) don't need a key, but the SDK insists on one.
     apiKey: s.openaiKey || 'no-key',
     baseURL: s.openaiBaseUrl.trim().replace(/\/+$/, '') || undefined,
@@ -15,12 +22,12 @@ function openai(s: Settings) {
 }
 
 // Grok speaks the OpenAI chat format, so it rides on the OpenAI SDK.
-function xai(s: Settings) {
-  return new OpenAI({ apiKey: s.xaiKey, baseURL: 'https://api.x.ai/v1', dangerouslyAllowBrowser: true })
+async function xai(s: Settings) {
+  return new (await loadOpenAI())({ apiKey: s.xaiKey, baseURL: 'https://api.x.ai/v1', dangerouslyAllowBrowser: true })
 }
 
-function anthropic(s: Settings) {
-  return new Anthropic({
+async function anthropic(s: Settings) {
+  return new (await loadAnthropic())({
     apiKey: s.anthropicKey,
     // The SDK appends /v1/messages itself, so accept URLs pasted with or without /v1.
     baseURL: s.anthropicBaseUrl.trim().replace(/\/+$/, '').replace(/\/v1$/, '') || undefined,
@@ -59,7 +66,7 @@ export async function listModels(s: Settings): Promise<ModelOption[]> {
     jobs.push(
       (async () => {
         const found: ModelOption[] = []
-        for await (const m of anthropic(s).models.list({ limit: 100 })) {
+        for await (const m of (await anthropic(s)).models.list({ limit: 100 })) {
           found.push({
             id: `anthropic:${m.id}`,
             provider: 'anthropic',
@@ -80,7 +87,7 @@ export async function listModels(s: Settings): Promise<ModelOption[]> {
     jobs.push(
       (async () => {
         const found: (ModelOption & { created: number })[] = []
-        for await (const m of openai(s).models.list()) {
+        for await (const m of (await openai(s)).models.list()) {
           if (!custom && (!OPENAI_CHAT.test(m.id) || OPENAI_SKIP.test(m.id))) continue
           found.push({
             id: `openai:${m.id}`,
@@ -102,7 +109,7 @@ export async function listModels(s: Settings): Promise<ModelOption[]> {
     jobs.push(
       (async () => {
         const found: (ModelOption & { created: number })[] = []
-        for await (const m of xai(s).models.list()) {
+        for await (const m of (await xai(s)).models.list()) {
           if (!/^grok/.test(m.id) || /(image|imagine|vision-beta|-\d{4}$)/.test(m.id)) continue
           found.push({
             id: `xai:${m.id}`,
@@ -222,7 +229,7 @@ export async function streamChat(a: StreamArgs): Promise<StreamResult> {
     if (a.messages.some((m) => m.attachments?.some((x) => x.kind === 'pdf'))) {
       throw new Error('Grok can’t read PDFs here yet. Photos and text files work, or switch to a GPT or Claude model for PDFs.')
     }
-    const stream = await xai(a.settings).chat.completions.create(
+    const stream = await (await xai(a.settings)).chat.completions.create(
       { model: a.model.model, messages: toOpenAI(a.messages, a.settings.systemPrompt), stream: true },
       { signal: a.signal },
     )
@@ -232,7 +239,7 @@ export async function streamChat(a: StreamArgs): Promise<StreamResult> {
 
   if (a.model.provider === 'openai') {
     if (!a.settings.openaiKey && !a.settings.openaiBaseUrl.trim()) throw new Error('Add an OpenAI API key in Settings to use this model.')
-    const stream = await openai(a.settings).chat.completions.create(
+    const stream = await (await openai(a.settings)).chat.completions.create(
       { model: a.model.model, messages: toOpenAI(a.messages, a.settings.systemPrompt), stream: true },
       { signal: a.signal },
     )
@@ -241,7 +248,7 @@ export async function streamChat(a: StreamArgs): Promise<StreamResult> {
   }
 
   if (!a.settings.anthropicKey) throw new Error('Add an Anthropic API key in Settings to use this model.')
-  const stream = anthropic(a.settings).messages.stream(
+  const stream = (await anthropic(a.settings)).messages.stream(
     {
       model: a.model.model,
       max_tokens: Math.min(a.model.maxTokens ?? 8192, 64000),
@@ -268,7 +275,7 @@ export async function streamChat(a: StreamArgs): Promise<StreamResult> {
 export async function transcribe(s: Settings, audio: Blob): Promise<string> {
   const ext = audio.type.includes('mp4') ? 'mp4' : audio.type.includes('ogg') ? 'ogg' : 'webm'
   const file = new File([audio], `voice.${ext}`, { type: audio.type || 'audio/webm' })
-  const client = openai(s)
+  const client = await openai(s)
   try {
     const r = await client.audio.transcriptions.create({ file, model: 'gpt-4o-transcribe' })
     return r.text.trim()
@@ -280,7 +287,7 @@ export async function transcribe(s: Settings, audio: Blob): Promise<string> {
 
 /** Text to speech for "Read aloud" and voice mode. Returns an object URL for an <audio> element. */
 export async function speak(s: Settings, input: string, signal?: AbortSignal): Promise<string> {
-  const r = await openai(s).audio.speech.create(
+  const r = await (await openai(s)).audio.speech.create(
     {
       model: 'gpt-4o-mini-tts',
       voice: s.voice || 'marin',
@@ -293,7 +300,7 @@ export async function speak(s: Settings, input: string, signal?: AbortSignal): P
 }
 
 export function friendlyError(e: unknown): string {
-  if (e instanceof Anthropic.APIError || e instanceof OpenAI.APIError) {
+  if ((AnthropicSdk && e instanceof AnthropicSdk.APIError) || (OpenAISdk && e instanceof OpenAISdk.APIError)) {
     if (e.status === 401) return 'That API key was rejected. Check it in Settings.'
     if (e.status === 429) return 'Rate limited or out of credits on this key. Try again shortly, or check your billing.'
     if (e.status === 404) return 'This model isn’t available on your key. Pick another model.'
